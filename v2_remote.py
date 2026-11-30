@@ -33,4 +33,5 @@ def delete_a_note(note_id: int) -> str:
 
 
 if __name__ == "__main__":
+    # runs over any remote port
     mcp.run(transport="http", host="0.0.0.0", port=8000)

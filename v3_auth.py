@@ -11,10 +11,18 @@ What changed vs v2:
   3. Notes are stored per user (the `sub` claim), so two users never see each other's notes.
 """
 
+import logging
 import os
+from urllib.parse import urlparse
 
 import httpx
-from descope_mcp import DescopeMCP, InsufficientScopeError, get_connection_token, require_scopes, validate_token
+from descope import DescopeClient
+from descope_mcp import (
+    InsufficientScopeError,
+    get_connection_token,
+    require_scopes,
+    validate_token,
+)
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.descope import DescopeProvider
@@ -22,9 +30,26 @@ from fastmcp.server.dependencies import get_access_token
 
 from notes_db import add_note, delete_note, list_notes
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 load_dotenv()
 
 CONFIG_URL = os.environ["DESCOPE_CONFIG_URL"]
+MANAGEMENT_KEY = os.environ.get("DESCOPE_MANAGEMENT_KEY")
+if not MANAGEMENT_KEY:
+    raise RuntimeError("Set DESCOPE_MANAGEMENT_KEY in the environment or .env file")
+
+PROJECT_ID = next(
+    (
+        part
+        for part in urlparse(CONFIG_URL).path.split("/")
+        if part.startswith("P")
+    ),
+    None,
+)
+if not PROJECT_ID:
+    raise ValueError("Could not extract the Descope project ID from DESCOPE_CONFIG_URL")
 SERVER_URL = os.environ.get("MCP_SERVER_URL", "http://localhost:8000/mcp")
 BASE_URL = SERVER_URL.removesuffix("/mcp")
 
@@ -37,15 +62,28 @@ auth = DescopeProvider(
 mcp = FastMCP("notes", auth=auth)
 
 # --- 2. Descope's MCP SDK: scope checks + connection (third-party) tokens ---------------
-DescopeMCP(well_known_url=CONFIG_URL, mcp_server_url=SERVER_URL)
+descope_client = DescopeClient(
+    project_id=PROJECT_ID,
+    management_key=MANAGEMENT_KEY,
+)
 
 
 def current_user(*scopes: str) -> tuple[str, str]:
     """Return (user_id, raw_token) for the caller, or raise if they lack the scopes."""
     tok = get_access_token()  # already signature-checked by DescopeProvider
     if tok is None:
+        logger.warning("No access token found for notes request")
         raise PermissionError("Authentication required")
-    claims = validate_token(tok.token)  # Descope re-validates signature, expiry and audience
+    logger.info(
+        "Access token received (value omitted); client_id=%s scopes=%s",
+        tok.client_id,
+        tok.scopes,
+    )
+    claims = validate_token(
+        tok.token,
+        descope_client=descope_client,
+        audience=SERVER_URL,
+    )
     claims.setdefault("scopes", tok.scopes)
     require_scopes(claims, list(scopes))  # raises InsufficientScopeError (MCP spec format)
     return claims.get("sub") or claims.get("userId"), tok.token
@@ -114,6 +152,7 @@ if GITHUB_CONNECTION_ID:
             user_id=user_id,
             app_id=GITHUB_CONNECTION_ID,
             access_token=mcp_token,  # policy is enforced against the caller's MCP token
+            project_id=PROJECT_ID,
         )
         async with httpx.AsyncClient() as http:
             r = await http.get(

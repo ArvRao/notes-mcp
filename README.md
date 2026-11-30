@@ -9,7 +9,7 @@ Three versions of the same "notes" MCP server, built in the order you show them 
 | File | What it is | Auth |
 |---|---|---|
 | `v1_local.py` | stdio server, Claude/Cursor launch it as a subprocess | none (local only) |
-| `v2_remote.py` | same tools over Streamable HTTP at `http://localhost:8000/mcp` | none (the problem) |
+| `v2_remote.py` | same tools over Streamable HTTP at `http://localhost:8000/mcp` | none; do not expose publicly |
 | `v3_auth.py` | same tools, protected by Descope, notes stored per user, scopes per tool | Descope OAuth 2.1 |
 | `test_client.py` | terminal client; `--oauth` triggers the browser login flow | |
 | `notes_db.py` | SQLite helper shared by all three | |
@@ -24,27 +24,45 @@ uv sync
 cp .env.example .env
 ```
 
+Choose the server version that matches the client:
+
+- **v1** is local stdio. The client starts the server on the same machine.
+- **v2** is remote HTTP without authentication. Keep it on a trusted development network only.
+- **v3** is the authenticated HTTP server for remote access and per-user notes.
+
 ## v1: local (stdio)
 
-Cursor: `~/.cursor/mcp.json`
+The workspace [`.vscode/mcp.json`](./.vscode/mcp.json) includes a `notes-local` server that starts
+`v1_local.py` with `uv`. Open this repository in VS Code, then start `notes-local` from the MCP
+Servers view or Command Palette.
+
+For Claude Desktop, add a local stdio server to
+`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS:
 
 ```json
 {
   "mcpServers": {
     "notes": {
-      "command": "uv",
-      "args": ["run", "--directory", "C:/Users/User/Desktop/descope-mcp-video", "v1_local.py"]
+      "command": "/opt/homebrew/bin/uv",
+      "args": [
+        "run",
+        "--directory",
+        "/absolute/path/to/notes-mcp-server",
+        "v1_local.py"
+      ]
     }
   }
 }
 ```
 
-Claude Desktop: same block in `%APPDATA%/Claude/claude_desktop_config.json`.
+Replace the directory with the repository's absolute path, save, and restart Claude Desktop. This
+launches the server locally and uses the `notes.db` beside the project. Installing this local setup
+on another computer starts another server and uses that computer's database; it does not share notes.
 
 Or from the terminal, no editor needed:
 
 ```bash
-uv run python -c "import asyncio; from fastmcp import Client; asyncio.run((lambda: Client('v1_local.py').__aenter__())())"
+uv run test_client.py --url v1_local.py
 ```
 
 ## v2: remote, no auth
@@ -57,8 +75,7 @@ uv run v2_remote.py
 uv run test_client.py
 ```
 
-Cursor: `{"notes": {"url": "http://localhost:8000/mcp"}}`. Point out that the same URL works from any machine
-on the network and there is no "who" anywhere.
+The endpoint is `http://localhost:8000/mcp`; the workspace MCP config has a `notes-remote` entry for it. The server binds to all network interfaces, but it has **no authentication**: anyone who can reach it can list, add, or delete notes. Do not expose v2 to the public internet or use it for sensitive data. A machine on a trusted LAN can use the host machine's LAN address, but that still gives every reachable device access.
 
 ## v3: Descope
 
@@ -72,7 +89,12 @@ on the network and there is no "who" anywhere.
    - `notes:read`, consent text "Read your notes"
    - `notes:write`, consent text "Create and delete your notes"
    Leave both optional so you can demo denying one on the consent screen.
-6. Expand **Connect your MCP server to Descope** and copy the **Well-Known URL**. Put it in `.env` as `DESCOPE_CONFIG_URL`.
+6. Create a server-side **Management Key** for this project. Use **Static Secret**, choose the
+   project-specific **Authentication** role, and do not grant **Full Access**. Keep the generated
+   value private.
+7. Expand **Connect your MCP server to Descope** and copy the **Well-Known URL**.
+8. Put the Well-Known URL and Management Key in `.env` as `DESCOPE_CONFIG_URL` and
+   `DESCOPE_MANAGEMENT_KEY`. Set `MCP_SERVER_URL` to the exact MCP endpoint, ending in `/mcp`.
 
 ### Run
 
@@ -80,38 +102,65 @@ on the network and there is no "who" anywhere.
 uv run v3_auth.py
 ```
 
-Show the 401 first:
+The server checks that `DESCOPE_MANAGEMENT_KEY` is present at startup. `v3_auth.py` uses it to create
+a Descope client for token validation; it passes that client and `MCP_SERVER_URL` as the expected
+token audience. The URL in `.env` must match the **MCP Server URL** configured in Descope.
+
+### Test authentication and scopes
+
+First send a request without a token to the v3 endpoint:
 
 ```bash
-curl -i -X POST http://localhost:8000/mcp -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+curl -i -X POST "http://localhost:8000/mcp" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-You get `401` and a `WWW-Authenticate` header pointing at
-`http://localhost:8000/.well-known/oauth-protected-resource/mcp`, which lists Descope as the authorization server.
-That header is the entire "how does Claude know where to log in" mechanism.
+Expect `401 Unauthorized` and a `WWW-Authenticate` header pointing at the protected-resource metadata.
+Then authenticate a client and call `whoami`; it should return the caller's `user_id`, `client_id`,
+and granted scopes. The server logs the client ID and scopes, but never the raw access token.
 
-Then the real flow from the terminal (browser opens, Descope login, consent screen with the two scopes):
+Call `list_my_notes` to test `notes:read`. Call `add_a_note` or `delete_a_note` to test
+`notes:write`. To test scope enforcement, grant only `notes:read` in consent and try a write tool;
+the tool should report `insufficient_scope`.
 
 ```bash
 uv run test_client.py --oauth
 ```
 
-Then Cursor: add `{"notes": {"url": "http://localhost:8000/mcp"}}`, click the server, it opens the browser for
-login + consent, comes back green. Ask it "what notes do I have", "add a note", "delete note 2".
+### Connect Claude Desktop remotely
 
-Claude (desktop or claude.ai) custom connectors need a public HTTPS URL. Fastest way for the demo:
+Claude's remote custom connector must reach the server over public HTTPS on port 443. A
+`localhost` or private LAN URL is not reachable by Claude's cloud connector. For local development,
+use a temporary HTTPS tunnel or a public HTTPS reverse proxy. **Only tunnel v3**, never the
+unauthenticated v2 server.
+
+For a temporary Cloudflare Tunnel:
 
 ```bash
 cloudflared tunnel --url http://localhost:8000
 ```
 
-Set `MCP_SERVER_URL` in `.env` and **MCP Server URL** in the console to `https://<tunnel>.trycloudflare.com/mcp`,
-restart, then Claude -> Settings -> Connectors -> Add custom connector -> paste the URL.
-For the real deploy do the same on the Hostinger VPS behind Caddy/nginx with a domain.
+Set `MCP_SERVER_URL` in `.env` and **MCP Server URL** in the Descope Console to the same
+`https://<tunnel-hostname>.trycloudflare.com/mcp` URL, then restart `v3_auth.py`. Keep both the
+server and tunnel running. Temporary tunnel URLs can change when restarted; update both settings
+when they do.
+
+In Claude, go to **Customize → Connectors → Add custom connector**, enter the HTTPS `/mcp` URL,
+connect, and complete the Descope sign-in and consent flow. You do not add a remote connector to
+`claude_desktop_config.json`. That JSON is for local servers Claude launches on that machine.
+Plugins/extensions and connectors are related but different: a plugin or desktop extension can
+package capabilities or a local MCP server; a connector links Claude to a remote service.
+
+For a persistent deployment, use a stable domain with HTTPS (port 443) and a reverse proxy such as
+Caddy or nginx. Keep the SQLite database on the server host; v3 partitions notes by authenticated
+user.
 
 ### Things to demo once logged in
 
-- `whoami` shows the user id, the client id Cursor registered with, and the granted scopes.
+- `whoami` shows the user ID, OAuth client ID, and granted scopes. The client ID may be an opaque
+  identifier; match it to the registered client in Descope's MCP Server Clients list.
 - Log in as a second user (incognito) and show the notes are different: per-user data from the `sub` claim, zero extra code.
 - On the consent screen approve only `notes:read`, then try `add_a_note`: you get the MCP-spec `insufficient_scope` error
   from `require_scopes`, and the client can re-prompt for the missing scope.
@@ -128,9 +177,6 @@ For the real deploy do the same on the Hostinger VPS behind Caddy/nginx with a d
 
 ## Verify before filming
 
-- After creating the MCP server, confirm the token `aud` includes both the project id and the MCP Server URL.
-  FastMCP's `DescopeProvider` checks the project id; `descope_mcp.validate_token` checks the MCP Server URL.
-  If one of them complains, the fix is either to leave MCP Server URL empty in the console and drop
-  `mcp_server_url=` in `v3_auth.py`, or to pass a custom `token_verifier` to `DescopeProvider`.
+- Confirm the token audience and the configured **MCP Server URL** match. Do not disable audience
+  validation to work around a mismatch; use the same public `/mcp` URL in `.env` and the Descope Console.
 - Which registration method Cursor / Claude use today (DCR vs CIMD). Enabling both covers it.
-- Whether Claude Desktop accepts a `trycloudflare.com` URL as a custom connector (it should; it is HTTPS).

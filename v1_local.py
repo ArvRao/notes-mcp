@@ -11,19 +11,19 @@ from notes_db import add_note, delete_note, list_notes
 mcp = FastMCP("notes")
 
 
-@mcp.tool()
+@mcp.tool(description="List all saved notes")
 def list_my_notes() -> list[dict]:
     """List all saved notes."""
     return list_notes(owner="local")
 
 
-@mcp.tool()
+@mcp.tool(description="Add a new note")
 def add_a_note(text: str) -> dict:
     """Save a new note."""
     return add_note(owner="local", text=text)
 
 
-@mcp.tool()
+@mcp.tool(description="Delete a note by id")
 def delete_a_note(note_id: int) -> str:
     """Delete a note by id."""
     return "deleted" if delete_note(owner="local", note_id=note_id) else "not found"

@@ -1,0 +1,17 @@
+{
+  "servers": {
+    "notes-local": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${workspaceFolder}",
+        "v1_local.py"
+      ]
+    },
+    "notes-remote": {
+      "url": "http://localhost:8000/mcp"
+    }
+  }
+}
